@@ -1,5 +1,5 @@
 import { connect } from 'cloudflare:sockets';
-const uuid = '2523c510-9ff0-415b-9582-93949bfae7e3', maxED = 8192, MSS = 1400;
+const uuid = 'YOUR_UUID_HERE', maxED = 8192, MSS = 1400;
 export default { fetch: req => req.headers.get('Upgrade') === 'websocket' ? ws(req) : new Response('ok') };
 const idB = Uint8Array.fromHex(uuid.replaceAll('-', '')), dec = new TextDecoder(), enc = s => new TextEncoder().encode(s), E = new Uint8Array(0);
 const cat = (...a) => { const r = new Uint8Array(a.reduce((s, x) => s + x.length, 0)); a.reduce((o, x) => (r.set(x, o), o + x.length), 0); return r; };

@@ -1,122 +1,73 @@
-# CF Worker 免VPS · 22国真家宽 (MS-SSTP)
+# CF Worker 免 VPS · 全站真家宽 2.0 (KV 动态热备版)
 
-> Cloudflare Worker · zero VPS · pure-JS MS-SSTP → SoftEther/VPNGate residential broadband (`真家宽`) across **22 countries** (28 example volunteer nodes in `worker/worker_stealth_sub.js`).
+> **0 VPS · 纯 JS 用户态协议栈 · 全站原生真家宽 · Cloudflare KV 动态热备（换血永不重部署，防 CF 封号）**
 
-**English:** Deploy one Cloudflare Worker that accepts `VLESS + WebSocket + TLS` and exits through multi-country native residential fiber via an in-Worker MS-SSTP + PPP + IPv4 + TCP stack — **no VPS required**.
-
----
-
-## ⚠️ Stability / 稳定性（必读）
-
-**This path is LESS stable than the VPS Mihomo hot-standby residential skill.**
-
-Sibling (more reliable / 更稳):  
-**https://github.com/free-dam-man/homeline-residential-exit-skill**
-
-Honest caveats:
-
-| Reality | What it means |
-|---|---|
-| Volunteer SoftEther / VPNGate home routers | Nodes go **offline** without notice |
-| Country / ISP labels | Can be **wrong or stale** |
-| Cloudflare Worker | **Cold starts**, edge **1101**, **China 5G timeouts** can bite |
-| Concurrent Shadowrocket tests | Many nodes at once often **fail over / time out** |
-| Stale CF preferred entry IPs | China often shows **all-Timeout** until entries are refreshed (see below) |
-
-**适合零成本尝鲜 / 没有 VPS 时的备选。**  
-**要稳定请用家宽 VPS 那套 Mihomo 热备**（上面的 sibling 仓库）。  
-Do **not** mistake this for production-grade always-on. See also [`STABILITY.md`](STABILITY.md).
+本项目通过单个 Cloudflare Worker 内置的纯 JavaScript 用户态网络栈（`VLESS + WS + TLS -> MS-SSTP + PPP + IPv4 + TCP`），直连公开自愿共享的全球志愿者家宽网关（VPN Gate MS-SSTP），让所有流量——包括**没有套 Cloudflare 的网站**——都从真实的各国运营商家庭宽带出口出去。
 
 ---
 
-## 入口 IP 自动刷新 / Entry IP auto-refresh（新）
+## 为什么做 2.0？（对比 1.0 借门方案的三大升级）
 
-China 5G **全部 Timeout** is usually **stale Cloudflare preferred entry IPs**, not a dead SSTP pool.
-
-This Worker stores preferred `ip:port` pairs in **KV**, rotates them in `buildSub`, and can soft-refresh on a daily cron (**~08:00 Asia/Shanghai**). Hard-refresh from a China-verified PINNED list: **prefer `PINNED.after.txt` (post China-probe) over `PINNED.txt`**. **The subscription URL never changes** — clients only pull-to-refresh. Each deployer's Worker cron + KV is independent.
-
-Full write-up: [`AUTO_REFRESH.md`](AUTO_REFRESH.md) · helper: `scripts/refresh_sstp_entries.py`
+| 维度 | 1.0 借 ProxyIP 门方案 | 2.0 纯 JS + KV 热备方案（本仓库） |
+|---|---|---|
+| **生效范围** | 仅对套了 CF CDN 的网站生效 | **全网全站生效**（实测 `gstatic.com` / `ipinfo.io` / `my.ippure.com` 全走真家宽） |
+| **落地池来源** | 需要自己满世界找 PROXYIP | **内置公开合规源自动筛池**（`scripts/refresh_kv_pool.py` 自动抓 VPN Gate 志愿家宽并过滤机房 ASN） |
+| **换血与防封号** | 每次换节点都要改变量/重部署，易触发 CF 封号 | **KV 动态热备（`SSTP_POOL`）**：Worker 只部署一次，后续换血只写 KV，订阅链接永不变 |
+| **容灾机制** | 单点断连 | **同国别 `BACKUPS` 自动竞速切换** + 60 秒内存缓存 + KV 异常自动回退 |
 
 ---
 
-## What it is / 这是什么
-
-One-liner architecture:
+## 仓库六件套结构
 
 ```text
-Shadowrocket / v2rayN / Clash Meta / Xray
-   │  VLESS + WS + TLS  (China-5G preferred CF entry IP:port)
-   ▼
-Cloudflare Worker  (worker_stealth_sub.js / worker_158_pure_js.js)
-   ├─ DoH (1.1.1.1) + user-space TCP/IPv4
-   ├─ PPP (LCP + PAP + IPCP)
-   ├─ preferred_entries in Workers KV (+ optional cron soft-refresh)
-   └─ MS-SSTP over TLS  (cloudflare:sockets)
-   ▼
-SoftEther / VPNGate residential volunteers  (vpn*.opengw.net)
-   → exit IP ≈ home broadband  (isResidential: true, low fraudScore when the node is healthy)
+.
+├── worker/
+│   ├── worker.js                 # 完整可部署的脱敏版 Worker（含 KV 热备、Base64 防 1101、零缓冲 flush）
+│   └── worker_158_pure_js.js     # 精简教学版 158 行纯 JS 协议栈参考
+├── scripts/
+│   ├── refresh_kv_pool.py        # 全自动抓池 -> 过滤机房 ASN -> SSTP+PPP 实拨 -> 写 CF KV (SSTP_POOL)
+│   ├── probe_vpngate_sstp.py     # 单点/批量 MS-SSTP 握手探测工具
+│   └── refresh_sstp_entries.py   # 国内 5G 优选入口 IP 刷新脚本
+├── verify/
+│   └── verify.sh                 # 本地 xray 端到端验真脚本（204 + IPPure 住宅纯度 + ipinfo 全站校验）
+├── config.example.env            # 配置模板（全占位符）
+├── SKILL.md                      # 写给 AI Agent（Grok Bot / Muse / Cursor / Claude Code）的一步到位部署说明书
+├── DESENSITIZATION-CHECKLIST.md  # 开源去敏检查清单
+├── STABILITY.md                  # 稳定性实话与适用边界
+└── LICENSE                       # MIT License
 ```
-
-Bundled example CFG covers **22 countries / 28 nodes**, including JP SoftBank/KDDI, KR KT/SKB/LGU+, US Charter/Comcast/Verizon, HK HKT, AU Telstra, VN FPT/VNPT, plus CA / UK / DE / FR / NL / BE / NO / IT / MX / RU / UA / LT / CO / HU / AE / TH (volunteer pool — availability varies day to day).
-
-Unlike a normal CF Worker proxy (exit = Cloudflare `AS13335` datacenter), healthy SSTP exits can show `isResidential: true` on checkers such as `my.ippure.com`.
 
 ---
 
-## Quick start（占位符 only）
+## 实测参考数据（2026-12-19 全链路实测）
 
-1. Copy `worker/worker_stealth_sub.js` (recommended) or the minimal `worker/worker_158_pure_js.js`.
-2. Replace placeholders at the top of the stealth Worker:
-   - `ID = '<YOUR_UUID>'`
-   - `SUB_TOKEN = '<YOUR_SUB_TOKEN>'`
-   - `HOST_DOMAIN = '<YOUR_CUSTOM_DOMAIN>'`
-3. Deploy to Cloudflare Workers (see `SKILL.md` for anti-`1101` upload rules: `rawBody: true`, Base64 protocol literals).
-4. Bind a custom domain → `<YOUR_CUSTOM_DOMAIN>`.
-5. Bind Workers KV as `ENTRIES_KV`, enable cron `0 0 * * *` (UTC ≈ 08:00 Asia/Shanghai). See [`AUTO_REFRESH.md`](AUTO_REFRESH.md).
-6. Open subscription (placeholders only):
+从 53 个存活公开 MS-SSTP 网关中抽测 18 条，剔除 2 条非住宅（教育网/非住宅段），留存 **16 条 6 国 100% 真家宽（`isResidential: true`，`FraudScore 0~8`）**；升级 KV 动态热备后走本地 `xray -> CF 优选入口 -> Worker -> 家宽出口` 抽测 5 国：
+
+- **美国 Allo Fiber**：`generate_204` 1494ms，`isResidential: true`，`fraudScore: 0`
+- **日本 SoftBank**：`generate_204` 4354ms，`isResidential: true`，`fraudScore: 3`，`ipinfo.io` 实测出 `AS17676 SoftBank Corp.`
+- **韩国 LG U+**：`generate_204` 3468ms，`isResidential: true`，`fraudScore: 2`，`ipinfo.io` 实测出 `AS3786 LG DACOM`
+- **泰国 AIS Fibre**：`generate_204` 4355ms，`isResidential: true`，`fraudScore: 8`，`ipinfo.io` 实测出 `AS133481 AIS Fibre`
+- **越南 FPT Telecom**：`generate_204` 10255ms，`ipinfo.io` 实测出 `AS18403 FPT Telecom`
+
+---
+
+## 一句话交给 AI Agent 自动部署
+
+把下面这段直接复制给支持工具调用的 AI Agent（如 Grok Bot / Muse / Cursor / Claude Code）：
 
 ```text
-https://<YOUR_CUSTOM_DOMAIN>/sub-<YOUR_SUB_TOKEN>
-```
-
-7. Import into Shadowrocket / v2rayN. Prefer China-5G entry IPs + empty `alpn=` + TLS `fragment` (details in `SKILL.md`).
-8. Verify with a real client — never claim a node works from Worker logs alone.
-
-Optional probe (no CF account needed):
-
-```bash
-python3 scripts/probe_vpngate_sstp.py --host vpn*.opengw.net --port 995
+读取本仓库的 SKILL.md，严格按里面的步骤在我自己的 Cloudflare 账号上部署 worker/worker.js：
+1. 生成全新的随机 UUID 和 SUB_TOKEN，创建并绑定 ENTRIES_KV；
+2. 用 multipart/form-data 一次性部署到位（不要反复改变量重部署），优先绑定我的自定义域名；
+3. 先问我想选哪些国家的出口，然后运行 scripts/refresh_kv_pool.py 把实测通过的公开志愿者家宽写入 KV 键 SSTP_POOL；
+4. 用 verify/verify.sh 跑本地 xray 端到端验真（必须同时过 generate_204、my.ippure.com 的 isResidential=true 和 ipinfo.io），只保留验真通过的节点，最后输出明文 .txt 订阅给我。
 ```
 
 ---
 
-## Directory
+## 丑话说在前头（必读）
 
-| Path | Role |
-|---|---|
-| `SKILL.md` | Deploy / anti-1101 / China-5G / E2E checklist (for AI or humans) |
-| `STABILITY.md` | Short stability caveats |
-| `AUTO_REFRESH.md` | Entry-IP KV + cron + PINNED hard refresh |
-| `worker/worker_stealth_sub.js` | Production stealth Worker + `/sub-` `/json-` `/entries-` `/probe-` + cron |
-| `worker/worker_158_pure_js.js` | Minimal ~158-line reference stack |
-| `scripts/probe_vpngate_sstp.py` | Standalone MS-SSTP handshake + residential IP check |
-| `scripts/refresh_sstp_entries.py` | Hot-update preferred entries (env placeholders) |
-| `LICENSE` | MIT |
-
----
-
-## Sibling: more stable VPS path
-
-If you have a VPS and want hotter standby / better uptime:
-
-→ **[free-dam-man/homeline-residential-exit-skill](https://github.com/free-dam-man/homeline-residential-exit-skill)** (Mihomo / 家宽 VPS 热备)
-
----
-
-## License
-
-MIT © 2026 free-dam-man / 思索者 — see [`LICENSE`](LICENSE).
-
-## Disclaimer
-
-For learning and network research only. Obey local laws and Cloudflare / SoftEther / VPNGate terms. Volunteer exits are unaudited; residential IP ≠ anonymity. No warranty.
+1. **只给产能，不给现货**：本仓库不含任何现成私密节点或他人账号，跑起来靠你自己的免费 Cloudflare 账号 + 公开志愿者家宽源。
+2. **不是自有固定家宽**：志愿者家宽随时可能下线或换 IP，本方案通过 KV 自动换血 + 同国别 `BACKUPS` 竞速缓解断流，但稳定性仍不如自建 VPS（内核态转发）。
+3. **纯 JS 用户态延迟**：首包 `204` 普遍在 `1.5s~4.5s`，适合打开美区/日韩区 App、注册验号、日常浏览，不适合看 4K 视频或打游戏。
+4. **严禁用于重要银行主力号**：公共志愿者出口存在 IP 频繁变动与多人共用风控，切勿用来登录美国主力银行、券商或高价值支付账号；核心金融账号请务必使用独占原生手机卡/eSIM 或自有固定宽带。
