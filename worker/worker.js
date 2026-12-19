@@ -237,7 +237,7 @@ const establishFastTun = (host, port) => {
         if (settled) return done();
         const tun = openTun(h, p);
         try {
-          const vip = await Promise.race([tun.establish(), new Promise((_, j) => setTimeout(() => j(0), 4200))]);
+          const vip = await Promise.race([tun.establish(), new Promise((_, j) => setTimeout(() => j(0), 4800))]);
           markAlive(hp);
           if (!settled) { settled = true; resolve({ tun, vip, h, p, hp }); } else { try { tun.sock.close(); } catch {} }
         } catch { markDead(hp); try { tun.sock.close(); } catch {} done(); }
@@ -248,14 +248,17 @@ const establishFastTun = (host, port) => {
 
 const makeTcp = (tun, vip, tIp, tPort) => {
   const sIp = new Uint8Array(vip.split('.').map(Number)), dIp = new Uint8Array(tIp.split('.').map(Number)), sp = 20000 + ((Math.random() * 40000) | 0);
-  let seq = (Math.random() * 0xFFFFFFFF) >>> 0, ack = 0;
-  const frame = (flags, data = E) => {
-    const dl = data.length, tl = 20 + dl, il = 20 + tl, f = new Uint8Array(48 + dl), v = new DataView(f.buffer);
+  let seq = (Math.random() * 0xFFFFFFFF) >>> 0, ack = 0, peerSack = false, winScaled = false;
+  const SYN_OPTS = new Uint8Array([2, 4, 5, 120, 4, 2, 1, 3, 3, 4, 1, 1]);
+  const frame = (flags, data = E, opts = E, winVal = 49152) => {
+    const ol = opts.length, dl = data.length, thl = 20 + ol, tl = thl + dl, il = 20 + tl, f = new Uint8Array(28 + tl), v = new DataView(f.buffer);
     f[0] = 0x10; f[2] = ((il + 8) >> 8) | 0x80; f[3] = (il + 8) & 0xFF; f[4] = 0xFF; f[5] = 0x03; f[6] = 0x00; f[7] = 0x21;
     f[8] = 0x45; v.setUint16(10, il); v.setUint16(12, (Math.random() * 65536) | 0); f[14] = 0x40; f[16] = 64; f[17] = 6;
     f.set(sIp, 20); f.set(dIp, 24); v.setUint16(18, csum(f.subarray(8, 28)));
-    v.setUint16(28, sp); v.setUint16(30, tPort); v.setUint32(32, seq); v.setUint32(36, ack); f[40] = 0x50; f[41] = flags; v.setUint16(42, 65535);
-    if (dl) f.set(data, 48);
+    v.setUint16(28, sp); v.setUint16(30, tPort); v.setUint32(32, seq); v.setUint32(36, ack);
+    f[40] = (thl >> 2) << 4; f[41] = flags; v.setUint16(42, winScaled ? winVal : 65535);
+    if (ol) f.set(opts, 48);
+    if (dl) f.set(data, 48 + ol);
     const ps = new Uint8Array(12 + tl), pv = new DataView(ps.buffer); ps.set(sIp, 0); ps.set(dIp, 4); ps[9] = 6; pv.setUint16(10, tl); ps.set(f.subarray(28), 12);
     v.setUint16(44, csum(ps)); return f;
   };
@@ -265,15 +268,15 @@ const makeTcp = (tun, vip, tIp, tPort) => {
     for (let i = 0; i < 4; i++) if (ipPkt[12 + i] !== dIp[i]) return null;
     if (u16(ipPkt, ihl) !== tPort || u16(ipPkt, ihl + 2) !== sp) return null;
     const doff = (ipPkt[ihl + 12] >> 4) * 4, ipLen = Math.min(ipPkt.length, u16(ipPkt, 2));
-    return { seq: u32(ipPkt, ihl + 4), flags: ipPkt[ihl + 13], payload: ipLen > ihl + doff ? ipPkt.subarray(ihl + doff, ipLen) : E };
+    return { seq: u32(ipPkt, ihl + 4), flags: ipPkt[ihl + 13], opts: doff > 20 ? ipPkt.subarray(ihl + 20, ihl + doff) : E, payload: ipLen > ihl + doff ? ipPkt.subarray(ihl + doff, ipLen) : E };
   };
   const buildSend = data => {
     const out = [];
-    for (let o = 0; o < data.length; o += 1300) { const ch = data.subarray(o, Math.min(o + 1300, data.length)); out.push(frame(0x18, ch)); seq = (seq + ch.length) >>> 0; }
+    for (let o = 0; o < data.length; o += 1360) { const ch = data.subarray(o, Math.min(o + 1360, data.length)); out.push(frame(0x18, ch)); seq = (seq + ch.length) >>> 0; }
     return out.length ? cat(...out) : E;
   };
   const handshake = async (init = E) => {
-    await tun.wr.write(frame(0x02)); seq = (seq + 1) >>> 0;
+    await tun.wr.write(frame(0x02, E, SYN_OPTS, 65535)); seq = (seq + 1) >>> 0;
     for (let r = 0; r < 400; r++) {
       const pk = await tun.readPkt();
       if (pk.ctrl) { if (pk.body.length >= 2 && u16(pk.body, 0) === 0x0008) await tun.wr.write(tunCtrl(0x0009)); continue; }
@@ -281,6 +284,13 @@ const makeTcp = (tun, vip, tIp, tPort) => {
       if (pp.protocol === 0xc021 && pp.code === 9) { const a = new Uint8Array(pp.raw); a[2] = 10; await tun.wr.write(tunData(a)); continue; }
       if (pp.protocol !== 0x0021) continue;
       const m = match(pp.ip); if (!m || (m.flags & 0x12) !== 0x12) continue;
+      for (let q = 0; q + 1 < m.opts.length;) {
+        const k = m.opts[q]; if (k === 0) break; if (k === 1) { q++; continue; }
+        const l = m.opts[q + 1]; if (l < 2 || q + l > m.opts.length) break;
+        if (k === 3) winScaled = true;
+        else if (k === 4) peerSack = true;
+        q += l;
+      }
       ack = (m.seq + 1) >>> 0;
       const ackFrame = frame(0x10);
       await tun.wr.write(init.length ? cat(ackFrame, buildSend(init)) : ackFrame);
@@ -292,7 +302,17 @@ const makeTcp = (tun, vip, tIp, tPort) => {
     const pkt = buildSend(data);
     if (pkt.length) await tun.wr.write(pkt);
   };
-  const sendAck = async () => { await tun.wr.write(frame(0x10)); };
+  const sendAck = async (sackBlocks = null, winVal = 49152) => {
+    if (peerSack && sackBlocks && sackBlocks.length) {
+      const n = Math.min(3, sackBlocks.length);
+      const opts = new Uint8Array(4 + n * 8), dv = new DataView(opts.buffer);
+      opts[0] = 1; opts[1] = 1; opts[2] = 5; opts[3] = 2 + n * 8;
+      for (let i = 0; i < n; i++) { dv.setUint32(4 + i * 8, sackBlocks[i][0] >>> 0); dv.setUint32(8 + i * 8, sackBlocks[i][1] >>> 0); }
+      await tun.wr.write(frame(0x10, E, opts, winVal));
+    } else {
+      await tun.wr.write(frame(0x10, E, E, winVal));
+    }
+  };
   return { handshake, send, sendAck, match, get ack() { return ack; }, set ack(v) { ack = v >>> 0; } };
 };
 
@@ -359,7 +379,9 @@ const buildSub = async (url, raw, env) => {
     const path = encodeURIComponent(`/s/${h}:${p}?ed=2560`);
     const name = encodeURIComponent(n.name);
     const entry = entries[ei % entries.length]; ei++;
-    links.push(`${pre}${ID}@${entry}?security=tls&type=ws&host=${host}&fp=chrome&sni=${host}&path=${path}&fragment=1%2C40-60%2C30-50%2Ctlshello&encryption=none&alpn=#${name}`);
+    const nofrag = url.searchParams.get('nofrag') === '1' || url.searchParams.get('frag') === '0';
+    const tail = nofrag ? '&encryption=none&alpn=http%2F1.1' : '&fragment=1%2C40-60%2C30-50%2Ctlshello&encryption=none&alpn=';
+    links.push(`${pre}${ID}@${entry}?security=tls&type=ws&host=${host}&fp=chrome&sni=${host}&path=${path}${tail}#${name}`);
   }
   const body = links.join('\n');
   return new Response(raw ? body : btoa(unescape(encodeURIComponent(body))), { headers: { 'content-type': 'text/plain; charset=utf-8', 'cache-control': 'no-store', 'Access-Control-Allow-Origin': '*' } });
@@ -441,6 +463,66 @@ export default {
         pending = [];
         (async () => {
           const ooo = new Map();
+          let oooBytes = 0, unacked = 0, ackTimer = null, stallTimer = null, stallRetries = 0, finSeq = null;
+          const MAX_OOO_PKTS = 512, MAX_OOO_BYTES = 1048576;
+          const clearTimers = () => {
+            if (ackTimer) { clearTimeout(ackTimer); ackTimer = null; }
+            if (stallTimer) { clearTimeout(stallTimer); stallTimer = null; }
+          };
+          const buildSackBlocks = () => {
+            if (!ooo.size) return null;
+            const base = tcpSession.tcp.ack;
+            const segs = [];
+            for (const [sq, buf] of ooo.entries()) {
+              const sOff = (sq - base) | 0;
+              if (sOff > 0) segs.push([sOff, sOff + buf.length]);
+            }
+            if (!segs.length) return null;
+            segs.sort((a, b) => a[0] - b[0]);
+            const merged = [];
+            for (const [l, r] of segs) {
+              if (!merged.length || l > merged[merged.length - 1][1]) merged.push([l, r]);
+              else if (r > merged[merged.length - 1][1]) merged[merged.length - 1][1] = r;
+            }
+            return merged.slice(0, 3).map(([l, r]) => [(base + l) >>> 0, (base + r) >>> 0]);
+          };
+          const dynWin = () => Math.max(4096, 49152 - ((oooBytes >> 4) | 0));
+          const armStall = () => {
+            if (stallTimer) { clearTimeout(stallTimer); stallTimer = null; }
+            if (!ooo.size || closed) { stallRetries = 0; return; }
+            stallTimer = setTimeout(async () => {
+              stallTimer = null;
+              if (closed || !ooo.size || stallRetries >= 6) return;
+              stallRetries++;
+              try { await tcpSession.tcp.sendAck(buildSackBlocks(), dynWin()); } catch {}
+              armStall();
+            }, 350);
+          };
+          const drainOoo = chunks => {
+            let progressed = true;
+            while (progressed && ooo.size) {
+              progressed = false;
+              const cur = tcpSession.tcp.ack;
+              if (ooo.has(cur)) {
+                const nd = ooo.get(cur); ooo.delete(cur); oooBytes -= nd.length;
+                tcpSession.tcp.ack = (cur + nd.length) >>> 0;
+                chunks.push(nd); progressed = true; continue;
+              }
+              for (const [sq, nd] of ooo.entries()) {
+                const df = (sq - cur) | 0;
+                if (df <= 0) {
+                  ooo.delete(sq); oooBytes -= nd.length;
+                  const endOff = df + nd.length;
+                  if (endOff > 0) {
+                    const part = df === 0 ? nd : nd.subarray(-df);
+                    tcpSession.tcp.ack = (cur + part.length) >>> 0;
+                    chunks.push(part);
+                  }
+                  progressed = true; break;
+                }
+              }
+            }
+          };
           try {
             for (;;) {
               const pk = await tcpSession.tun.readPkt();
@@ -449,33 +531,61 @@ export default {
               if (pp.protocol === 0xc021 && pp.code === 9) { const a = new Uint8Array(pp.raw); a[2] = 10; await tcpSession.tun.wr.write(tunData(a)); continue; }
               if (pp.protocol !== 0x0021) continue;
               const m = tcpSession.tcp.match(pp.ip); if (!m) continue;
-              if (m.flags & 0x04) { closeAll(); break; }
+              if (m.flags & 0x04) { clearTimers(); closeAll(); break; }
               const d = m.payload;
               if (d.length > 0) {
                 const diff = (m.seq - tcpSession.tcp.ack) | 0;
                 const chunks = [];
+                let immediateAck = false;
                 if (diff === 0) {
                   tcpSession.tcp.ack = (tcpSession.tcp.ack + d.length) >>> 0;
                   chunks.push(new Uint8Array(d));
-                  while (ooo.has(tcpSession.tcp.ack)) {
-                    const nd = ooo.get(tcpSession.tcp.ack);
-                    ooo.delete(tcpSession.tcp.ack);
+                  if (ooo.size) { drainOoo(chunks); immediateAck = true; }
+                  stallRetries = 0;
+                } else if (diff < 0) {
+                  if (diff + d.length > 0) {
+                    const nd = d.subarray(-diff);
                     tcpSession.tcp.ack = (tcpSession.tcp.ack + nd.length) >>> 0;
-                    chunks.push(nd);
+                    chunks.push(new Uint8Array(nd));
+                    if (ooo.size) drainOoo(chunks);
+                    stallRetries = 0;
                   }
-                } else if (diff < 0 && diff + d.length > 0) {
-                  const nd = d.subarray(-diff);
-                  tcpSession.tcp.ack = (tcpSession.tcp.ack + nd.length) >>> 0;
-                  chunks.push(new Uint8Array(nd));
-                } else if (diff > 0 && ooo.size < 32) {
-                  ooo.set(m.seq, new Uint8Array(d));
+                  immediateAck = true;
+                } else {
+                  if (ooo.size < MAX_OOO_PKTS && oooBytes + d.length <= MAX_OOO_BYTES) {
+                    const prev = ooo.get(m.seq);
+                    if (!prev || d.length > prev.length) {
+                      if (prev) oooBytes -= prev.length;
+                      ooo.set(m.seq, new Uint8Array(d));
+                      oooBytes += d.length;
+                    }
+                  }
+                  immediateAck = true;
                 }
-                await tcpSession.tcp.sendAck();
                 if (chunks.length) ws.send(chunks.length === 1 ? chunks[0] : cat(...chunks));
+                if (immediateAck || ++unacked >= 2 || d.length < 1200) {
+                  unacked = 0;
+                  if (ackTimer) { clearTimeout(ackTimer); ackTimer = null; }
+                  await tcpSession.tcp.sendAck(ooo.size ? buildSackBlocks() : null, dynWin());
+                } else if (!ackTimer) {
+                  ackTimer = setTimeout(() => {
+                    ackTimer = null;
+                    if (!closed && unacked > 0) { unacked = 0; tcpSession.tcp.sendAck(null, dynWin()).catch(() => {}); }
+                  }, 15);
+                }
+                if (ooo.size) armStall(); else if (stallTimer) { clearTimeout(stallTimer); stallTimer = null; stallRetries = 0; }
               }
-              if (m.flags & 0x01) { tcpSession.tcp.ack = (tcpSession.tcp.ack + 1) >>> 0; await tcpSession.tcp.sendAck(); closeAll(); break; }
+              if (m.flags & 0x01) {
+                finSeq = (m.seq + d.length) >>> 0;
+              }
+              if (finSeq !== null && !ooo.size && tcpSession.tcp.ack === finSeq) {
+                clearTimers();
+                tcpSession.tcp.ack = (tcpSession.tcp.ack + 1) >>> 0;
+                await tcpSession.tcp.sendAck();
+                closeAll(); break;
+              }
             }
-          } catch { closeAll(); }
+          } catch { clearTimers(); closeAll(); }
         })();
       } catch { closeAll(); }
     };
