@@ -3,3 +3,10 @@ __pycache__/
 .env
 sub-raw.txt
 *.build.js
+rootfs/usr/local/bin/core
+rootfs/usr/local/bin/edge
+rootfs/usr/local/bin/refresh
+paas-persistent/rootfs/etc/app/seeds/*.yaml
+!paas-persistent/rootfs/etc/app/seeds/*.yaml.example
+paas-persistent/rootfs/etc/app/feed/*
+links.txt

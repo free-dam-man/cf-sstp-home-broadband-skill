@@ -1,0 +1,27 @@
+# Seed provider file for ONE country. Name it <cc>.yaml (e.g. jp.yaml) and put it in this folder.
+# One entry per verified volunteer gateway. Generate these with scripts/build_seeds.py,
+# which pulls the public VPN Gate list and converts each OpenVPN profile into a Mihomo
+# `type: openvpn` outbound. Mihomo runs OpenVPN in pure userspace (gVisor netstack):
+# no /dev/net/tun, no root, no kernel modules.
+# The <ca>/<cert>/<key> blocks below are placeholders; real ones come from the public
+# VPN Gate .ovpn profile (base64 field of https://www.vpngate.net/api/iphone/).
+proxies:
+  - name: XX-S1-<GATEWAY_IP>
+    type: openvpn
+    server: <GATEWAY_IP>
+    port: <GATEWAY_PORT>
+    proto: tcp
+    cipher: AES-128-CBC
+    auth: SHA1
+    ca: |
+      -----BEGIN CERTIFICATE-----
+      <CA_CERT_FROM_PUBLIC_VPNGATE_PROFILE>
+      -----END CERTIFICATE-----
+    cert: |
+      -----BEGIN CERTIFICATE-----
+      <CLIENT_CERT_FROM_PUBLIC_VPNGATE_PROFILE>
+      -----END CERTIFICATE-----
+    key: |
+      -----BEGIN RSA PRIVATE KEY-----
+      <CLIENT_KEY_FROM_PUBLIC_VPNGATE_PROFILE>
+      -----END RSA PRIVATE KEY-----

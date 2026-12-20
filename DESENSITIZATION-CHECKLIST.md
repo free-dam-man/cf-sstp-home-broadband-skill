@@ -15,3 +15,10 @@ Before publishing or forking this repository publicly, verify **every item below
 ```bash
 git grep -nE "YOUR_REAL_DOMAIN|sub-[0-9a-f]{8,}|Bearer [A-Za-z0-9_-]{20,}|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}" || echo "CLEAN"
 ```
+
+## PaaS Persistent Edition additions
+
+- [ ] `paas-persistent/rootfs/etc/app/core.yaml` still contains only `<YOUR_UUID>`.
+- [ ] `paas-persistent/rootfs/etc/app/edge.conf` still contains only `<YOUR_FEED_TOKEN>`.
+- [ ] No generated `seeds/<cc>.yaml`, `feed/list.txt`, `links.txt`, or downloaded binaries (`core`, `edge`, `refresh`) are committed.
+- [ ] No platform-assigned domain (`*.unikraft.app` or other), namespace, service name tied to an account, or exit IP.

@@ -1,3 +1,8 @@
+# Two editions
+
+- **Free Container PaaS Persistent Edition** ([`paas-persistent/`](paas-persistent/)) keeps tunnels alive in an always-on container, so concurrent browser connections reuse an established tunnel instead of redoing a handshake each time. It adds per-country `fallback` health checks and a periodic refresher. Volunteer exits can still go offline.
+- The notes below describe the **stateless CF Worker edition**.
+
 # Stability / 稳定性（必读）
 
 This zero-VPS Cloudflare Worker + MS-SSTP path is **less stable** than the VPS Mihomo hot-standby residential exit skill:

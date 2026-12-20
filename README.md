@@ -1,4 +1,35 @@
-# CF Worker 免 VPS · 全站真家宽 2.0 (KV 动态热备版)
+# 免 VPS · 全站真家宽（免费容器 PaaS 常驻版 3.0 + CF Worker 版 2.0）
+
+> **推荐：免费容器 PaaS 常驻版** · 0 VPS · 0 信用卡 · 0 `/dev/net/tun` · 0 自写协议代码 · 现成 Mihomo 用户态 OpenVPN + Caddy · 13 国真家宽合并订阅 · 自动热备 + 定时拉新换血
+
+本仓库提供两种"不租 VPS 拿真家宽"的版本，出口都来自公开自愿共享的 VPN Gate 志愿者网关：
+
+| | **常驻版 3.0：免费容器 PaaS（推荐）** | 无状态版 2.0：CF Worker |
+|---|---|---|
+| 目录 | [`paas-persistent/`](paas-persistent/) | `worker/` + `scripts/` |
+| 组件 | 现成 Mihomo（用户态 OpenVPN）+ Caddy + 定时拉新程序 | 单个 Worker 内纯 JS 用户态 SSTP 协议栈 |
+| 出口协议 | VPN Gate OpenVPN | VPN Gate MS-SSTP |
+| 运行方式 | 常驻容器，隧道保持在线 | 无状态，按请求执行 |
+| 国家 | 实测 13 国，一条合并订阅按路径选国家 | KV 池按国家选路 |
+| 保活 | 同国 `fallback` 测活切备 + 定时拉新热重载 | KV 热备池 + 同国别 BACKUPS |
+
+## 为什么推荐常驻版
+
+**无状态 CF Workers 免费版在中国大陆的真实瓶颈**：单个网页在浏览器里会同时打开大约 30~50 条并发连接，而 Worker 是无状态的，每条连接都要重新做一遍完整的 SSTP 握手；再加上 Workers 免费版单次请求 10ms 的 CPU 上限，结果就是单条测速能通，真正打开网页时却容易卡住。
+
+**常驻版的突破**：把现成的 Mihomo 用户态 OpenVPN 和 Caddy 放进一个免费的 512MB 常驻容器（实测参考：Unikraft Cloud 免费档），不需要 VPS、不需要信用卡、不需要 `/dev/net/tun` 或 root，也不用自己写任何协议代码。隧道拨通后一直保持，新连接直接复用：
+
+- 10MB 下载连测 3 次，速度 2.6~2.8 MB/s；20 并发 HTTPS 大多数 1.5~3.6 秒完成（从测试机测量，大陆手机体感请自行实测）。
+- 合并订阅 13 国逐国端到端实测全部通过，13/13 `isResidential: true`，FraudScore 0~10（韩国 SK Broadband 0、日本 SoftBank 1、乌克兰 Corbina 2、泰国 AIS / 越南 FPT 3、美国 Alaska GCI 5）。
+- 一条合并订阅，小火箭里按国家备注自由切换。
+- 两层保活：同国 `fallback` 每 10 秒测活、主线掉了自动切同国备用线；定时拉新程序定期从 VPN Gate 补新出口并热重载，上游失败时绝不误清空现有列表。
+
+详细模板、部署步骤和实测表见 [`paas-persistent/README.md`](paas-persistent/README.md)。
+
+---
+
+## CF Worker 版 2.0（无状态，KV 动态热备）
+
 
 > **0 VPS · 纯 JS 用户态协议栈 · 全站原生真家宽 · Cloudflare KV 动态热备（换血永不重部署，防 CF 封号）**
 
@@ -17,10 +48,11 @@
 
 ---
 
-## 仓库六件套结构
+## 仓库结构
 
 ```text
 .
+├── paas-persistent/              # 【推荐】免费容器 PaaS 常驻版：Mihomo 用户态 OpenVPN + Caddy + 定时拉新
 ├── worker/
 │   ├── worker.js                 # 完整可部署的脱敏版 Worker（含 KV 热备、Base64 防 1101、零缓冲 flush）
 │   └── worker_158_pure_js.js     # 精简教学版 158 行纯 JS 协议栈参考
@@ -51,7 +83,7 @@
 
 ---
 
-## 一句话交给 AI Agent 自动部署
+## 一句话交给 AI Agent 自动部署（CF Worker 版；常驻版口令见 SKILL.md）
 
 把下面这段直接复制给支持工具调用的 AI Agent（如 Grok Bot / Muse / Cursor / Claude Code）：
 
@@ -64,6 +96,17 @@
 ```
 
 ---
+
+## 一句话交给 AI Agent 部署常驻版（推荐）
+
+```text
+读取本仓库的 SKILL.md 的 Part P 和 paas-persistent/README.md，在我自己的免费容器 PaaS 账号上部署常驻版：
+1. 先问我想要哪些国家的出口；
+2. 用 paas-persistent/scripts/build_seeds.py 生成这些国家的种子，某国没有可用网关就如实告诉我，不要用别的国家顶替；
+3. 生成全新的随机 UUID 和订阅 token，替换占位符，服务名、镜像名、路径全部用中性命名；
+4. 部署后生成合并订阅，用 verify_countries.py 逐国端到端验真，只交付 204 通过、出口国家和备注一致、isResidential=true 的国家；
+5. 最后把明文 .txt 节点清单和合并订阅链接发给我。
+```
 
 ## 丑话说在前头（必读）
 

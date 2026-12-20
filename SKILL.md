@@ -3,6 +3,59 @@ name: cf-sstp-home-broadband
 description: "One-shot AI Agent deployment skill for a zero-VPS Cloudflare Worker pure-JS MS-SSTP multi-country native residential broadband gateway with Cloudflare KV dynamic hot-standby pool (SSTP_POOL) and automated local xray verification."
 ---
 
+# Zero-VPS Full-Site Native Residential Gateway (PaaS Persistent 3.0 recommended · CF Worker 2.0)
+
+## Choose the Edition
+
+- **Recommended: Free Container PaaS Persistent Edition** -> follow "Part P" below and `paas-persistent/README.md`.
+- CF Worker stateless edition (v2, KV hot-standby) -> follow sections 0-3 further below. Known Mainland China bottleneck: a browser opens ~30-50 concurrent streams per page, each stateless stream redoes the full SSTP handshake, and Workers Free caps CPU at 10ms per request, so real page loads stall even when a single speed test passes.
+
+---
+
+# Part P: Free Container PaaS Persistent Edition (Recommended)
+
+Off-the-shelf Mihomo (userspace OpenVPN outbound) + Caddy (path routing, combined feed, cover page) + periodic refresher, on one free always-on container (>= 512MB RAM). No VPS, no credit card, no `/dev/net/tun`, no root, no custom protocol code.
+
+## P1. Ask the user which exit countries they want
+Ask first (e.g. `JP,KR,US` or "all available"). Only build the countries the user asked for.
+
+## P2. Build seeds
+~~~bash
+cd paas-persistent
+python3 scripts/build_seeds.py --countries JP,KR,US --out rootfs/etc/app/seeds
+~~~
+If a requested country has no reachable volunteer gateway, the script says so. **Report it honestly; never silently substitute another country or a datacenter IP.**
+Adjust `core.yaml` / `edge.conf` listeners and paths if the country set differs from the 13-country template.
+
+## P3. Fill placeholders and add binaries
+- `rootfs/etc/app/core.yaml`: replace `<YOUR_UUID>` with a fresh random UUID.
+- `rootfs/etc/app/edge.conf`: replace `<YOUR_FEED_TOKEN>` with a fresh random token.
+- Put binaries in `rootfs/usr/local/bin/`: `core` (official Mihomo linux-amd64 with gVisor), `edge` (Caddy linux-amd64), `refresh` (`cd refresh && CGO_ENABLED=0 go build -o ../rootfs/usr/local/bin/refresh .`).
+
+## P4. Deploy with neutral names
+Deploy to a free container PaaS (reference: Unikraft Cloud, 512 MiB, `Kraftfile`; other Linux container PaaS: `Dockerfile`). Use neutral service, image, path and variable names with no proxy/protocol feature words. The container listens on 8080; the platform must terminate TLS on 443 and forward to 8080. Record the assigned domain as `<YOUR_DOMAIN>`.
+
+## P5. Build the combined subscription
+~~~bash
+python3 scripts/make_feed.py --domain <YOUR_DOMAIN> --uuid <YOUR_UUID> --countries JP,KR,US   --out rootfs/etc/app/feed/list.txt --plain links.txt
+~~~
+The feed is served at `https://<YOUR_DOMAIN>/feed-<YOUR_FEED_TOKEN>`.
+
+## P6. Verify every country before delivery (mandatory)
+~~~bash
+python3 scripts/verify_countries.py --feed-url https://<YOUR_DOMAIN>/feed-<YOUR_FEED_TOKEN>
+~~~
+Deliver only countries where `generate_204` passes, the exit country matches the remark, and `isResidential: true`. Report any mismatch or dead country honestly to the user and let them decide (accept, retry, or change country).
+
+## P7. Deliver
+Deliver the verified links as a **plain `.txt`** (not `.base64`) plus the combined subscription URL.
+
+## P8. Resilience (built in)
+1. Per-country `fallback` group with health checks (`generate_204`, interval 10s, `lazy: false`) switches to the next healthy same-country line automatically.
+2. `refresh` pulls the public VPN Gate list every `REFRESH_SECONDS` (default 2700), keeps healthy entries, adds reachable TCP candidates, and hot-reloads via the local Mihomo API. Guards: upstream fetch failure skips the round; a country with nothing healthy and nothing new keeps its old list; a failed reload restores the previous file.
+
+---
+
 # CF Worker Zero-VPS Full-Site Native Residential Gateway (v2 · KV Hot-Standby)
 
 This `SKILL.md` is written for AI Agents (Grok Bot, Muse, Cursor, Claude Code, etc.) to deploy, populate, verify, and deliver a working multi-country residential broadband subscription on the user's own Cloudflare account — **with zero VPS and zero manual PROXYIP hunting**.
