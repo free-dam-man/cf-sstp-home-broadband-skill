@@ -27,6 +27,16 @@ type cand struct {
 	Cfg        string
 }
 
+type mirrorItem struct {
+	CC         string
+	Server     string
+	Port       int
+	Speed      int64
+	LastSeen   string
+	ConfigPath string
+	Verified   bool
+}
+
 type state struct {
 	Name, Server string
 	Port         int
@@ -35,13 +45,15 @@ type state struct {
 }
 
 var (
-	src      = env("FEED_SOURCE", "https://www.vpngate.net/api/iphone/")
-	dir      = env("LIST_DIR", "/tmp/lists")
-	seedDir  = env("SEED_DIR", "/etc/app/seeds")
-	ctl      = env("CORE_API", "http://127.0.0.1:19090")
-	interval = envInt("REFRESH_SECONDS", 2700)
-	maxN     = envInt("MAX_PER_COUNTRY", 4)
-	country  []string
+	src         = env("FEED_SOURCE", "https://www.vpngate.net/api/iphone/")
+	mirrorIndex = env("MIRROR_INDEX", "https://raw.githubusercontent.com/GeorgeXie2333/vpngate-list-mirror/main/pool/servers.json")
+	mirrorBase  = env("MIRROR_BASE", "https://raw.githubusercontent.com/GeorgeXie2333/vpngate-list-mirror/main/")
+	dir         = env("LIST_DIR", "/tmp/lists")
+	seedDir     = env("SEED_DIR", "/etc/app/seeds")
+	ctl         = env("CORE_API", "http://127.0.0.1:19090")
+	interval    = envInt("REFRESH_SECONDS", 2700)
+	maxN        = envInt("MAX_PER_COUNTRY", 3)
+	country     []string
 )
 
 func env(k, d string) string {
@@ -50,6 +62,7 @@ func env(k, d string) string {
 	}
 	return d
 }
+
 func envInt(k string, d int) int {
 	if v := os.Getenv(k); v != "" {
 		if n, err := strconv.Atoi(v); err == nil {
@@ -75,7 +88,24 @@ func countries() []string {
 	return out
 }
 
-func fetch() ([]cand, error) {
+func parseOvpnMeta(cfg string) (server string, port int, proto string) {
+	for _, l := range strings.Split(cfg, "\n") {
+		f := strings.Fields(l)
+		if len(f) >= 3 && f[0] == "remote" {
+			server = f[1]
+			port, _ = strconv.Atoi(f[2])
+		}
+		if len(f) >= 2 && f[0] == "proto" {
+			proto = strings.TrimSuffix(strings.TrimSuffix(strings.ToLower(f[1]), "4"), "6")
+		}
+	}
+	if proto == "" {
+		proto = "udp"
+	}
+	return
+}
+
+func fetchAPI(want map[string]bool) (map[string][]cand, error) {
 	cl := &http.Client{Timeout: 60 * time.Second}
 	req, _ := http.NewRequest("GET", src, nil)
 	req.Header.Set("User-Agent", "Mozilla/5.0")
@@ -102,9 +132,13 @@ func fetch() ([]cand, error) {
 	if err != nil {
 		return nil, err
 	}
-	var out []cand
+	out := map[string][]cand{}
 	for _, r := range rows {
 		if len(r) < 15 || strings.HasPrefix(r[0], "#") || strings.HasPrefix(r[0], "*") {
+			continue
+		}
+		cc := strings.ToUpper(strings.TrimSpace(r[6]))
+		if !want[cc] {
 			continue
 		}
 		raw, err := base64.StdEncoding.DecodeString(strings.TrimSpace(r[14]))
@@ -112,35 +146,150 @@ func fetch() ([]cand, error) {
 			continue
 		}
 		cfg := string(raw)
-		c := cand{CC: strings.ToUpper(strings.TrimSpace(r[6])), Cfg: cfg}
-		c.Speed, _ = strconv.ParseInt(strings.TrimSpace(r[4]), 10, 64)
-		for _, l := range strings.Split(cfg, "\n") {
-			f := strings.Fields(l)
-			if len(f) >= 3 && f[0] == "remote" {
-				c.Server = f[1]
-				c.Port, _ = strconv.Atoi(f[2])
-			}
-			if len(f) >= 2 && f[0] == "proto" {
-				c.Proto = strings.TrimSuffix(f[1], "4")
-				c.Proto = strings.TrimSuffix(c.Proto, "6")
-			}
-		}
-		if c.Server == "" || c.Port == 0 || net.ParseIP(c.Server) == nil {
+		srv, port, proto := parseOvpnMeta(cfg)
+		if srv == "" || port == 0 || net.ParseIP(srv) == nil || proto != "tcp" {
 			continue
 		}
-		if c.Proto == "" {
-			c.Proto = "udp"
+		if block(cfg, "ca") == "" || block(cfg, "cert") == "" || block(cfg, "key") == "" {
+			continue
 		}
-		out = append(out, c)
+		spd, _ := strconv.ParseInt(strings.TrimSpace(r[4]), 10, 64)
+		out[cc] = append(out[cc], cand{CC: cc, Server: srv, Port: port, Proto: proto, Speed: spd, Cfg: cfg})
 	}
 	return out, nil
 }
 
-func reachable(c cand) bool {
-	if c.Proto != "tcp" {
-		return true // UDP cannot be probed cheaply; health-check decides
+// Stream-decode pool/servers.json so only target countries' TCP metadata stays in RAM.
+func fetchMirrorIndex(want map[string]bool) (map[string][]mirrorItem, error) {
+	if mirrorIndex == "" {
+		return nil, nil
 	}
-	conn, err := net.DialTimeout("tcp", net.JoinHostPort(c.Server, strconv.Itoa(c.Port)), 5*time.Second)
+	cl := &http.Client{Timeout: 60 * time.Second}
+	req, _ := http.NewRequest("GET", mirrorIndex, nil)
+	req.Header.Set("User-Agent", "Mozilla/5.0")
+	resp, err := cl.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != 200 {
+		return nil, fmt.Errorf("mirror status %d", resp.StatusCode)
+	}
+	dec := json.NewDecoder(io.LimitReader(resp.Body, 32<<20))
+	tok, err := dec.Token()
+	if err != nil || tok != json.Delim('{') {
+		return nil, fmt.Errorf("mirror bad root")
+	}
+	out := map[string][]mirrorItem{}
+	for dec.More() {
+		k, err := dec.Token()
+		if err != nil {
+			return nil, err
+		}
+		key, _ := k.(string)
+		if key != "servers" {
+			var skip json.RawMessage
+			if err := dec.Decode(&skip); err != nil {
+				return nil, err
+			}
+			continue
+		}
+		tok, err := dec.Token()
+		if err != nil || tok != json.Delim('[') {
+			return nil, fmt.Errorf("mirror bad servers array")
+		}
+		for dec.More() {
+			var s struct {
+				CC           string `json:"country_code"`
+				IP           string `json:"ip"`
+				ProbeReason  string `json:"probe_reason"`
+				Speed        int64  `json:"speed_bps"`
+				LastSeen     string `json:"last_seen_at"`
+				ProbeTargets []struct {
+					IP   string `json:"ip"`
+					Port int    `json:"port"`
+				} `json:"probe_targets"`
+				Config struct {
+					Path string `json:"path"`
+				} `json:"config"`
+				VPNProbe struct {
+					Status string `json:"status"`
+				} `json:"vpn_probe"`
+			}
+			if err := dec.Decode(&s); err != nil {
+				return nil, err
+			}
+			cc := strings.ToUpper(strings.TrimSpace(s.CC))
+			if !want[cc] || strings.ToLower(s.ProbeReason) != "tcp" || s.Config.Path == "" || len(s.ProbeTargets) == 0 {
+				continue
+			}
+			srv := s.ProbeTargets[0].IP
+			port := s.ProbeTargets[0].Port
+			if srv == "" || port == 0 || net.ParseIP(srv) == nil {
+				continue
+			}
+			out[cc] = append(out[cc], mirrorItem{
+				CC:         cc,
+				Server:     srv,
+				Port:       port,
+				Speed:      s.Speed,
+				LastSeen:   s.LastSeen,
+				ConfigPath: strings.TrimPrefix(s.Config.Path, "/"),
+				Verified:   s.VPNProbe.Status == "verified",
+			})
+		}
+		_, _ = dec.Token() // ']'
+	}
+	for cc := range out {
+		sort.Slice(out[cc], func(i, j int) bool {
+			if out[cc][i].Verified != out[cc][j].Verified {
+				return out[cc][i].Verified
+			}
+			if out[cc][i].LastSeen != out[cc][j].LastSeen {
+				return out[cc][i].LastSeen > out[cc][j].LastSeen
+			}
+			return out[cc][i].Speed > out[cc][j].Speed
+		})
+	}
+	return out, nil
+}
+
+func fetchMirrorConfig(m mirrorItem) (cand, bool) {
+	cl := &http.Client{Timeout: 20 * time.Second}
+	url := strings.TrimRight(mirrorBase, "/") + "/" + m.ConfigPath
+	req, _ := http.NewRequest("GET", url, nil)
+	req.Header.Set("User-Agent", "Mozilla/5.0")
+	resp, err := cl.Do(req)
+	if err != nil {
+		return cand{}, false
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != 200 {
+		return cand{}, false
+	}
+	var doc struct {
+		B64 string `json:"openvpn_config_base64"`
+	}
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&doc); err != nil {
+		return cand{}, false
+	}
+	raw, err := base64.StdEncoding.DecodeString(strings.TrimSpace(doc.B64))
+	if err != nil {
+		return cand{}, false
+	}
+	cfg := string(raw)
+	srv, port, proto := parseOvpnMeta(cfg)
+	if srv == "" || port == 0 || net.ParseIP(srv) == nil || proto != "tcp" {
+		return cand{}, false
+	}
+	if block(cfg, "ca") == "" || block(cfg, "cert") == "" || block(cfg, "key") == "" {
+		return cand{}, false
+	}
+	return cand{CC: m.CC, Server: srv, Port: port, Proto: "tcp", Speed: m.Speed, Cfg: cfg}, true
+}
+
+func tcpReachable(server string, port int) bool {
+	conn, err := net.DialTimeout("tcp", net.JoinHostPort(server, strconv.Itoa(port)), 4*time.Second)
 	if err != nil {
 		return false
 	}
@@ -177,7 +326,6 @@ func render(c cand, name string) string {
 	return b.String()
 }
 
-// current provider state from core API
 func providerState(cc string) []state {
 	cl := &http.Client{Timeout: 10 * time.Second}
 	resp, err := cl.Get(ctl + "/providers/proxies/" + strings.ToLower(cc))
@@ -208,7 +356,6 @@ func providerState(cc string) []state {
 	return out
 }
 
-// parse existing list file into entries keyed by name
 func readList(path string) (map[string]string, []string) {
 	b, err := os.ReadFile(path)
 	if err != nil {
@@ -272,15 +419,24 @@ func reload(cc string) error {
 }
 
 func refreshOnce() {
-	list, err := fetch()
-	if err != nil || len(list) == 0 {
-		log.Printf("refresh skipped: source fetch failed or empty: %v", err)
+	want := map[string]bool{}
+	for _, cc := range country {
+		want[cc] = true
+	}
+	apiByCC, err1 := fetchAPI(want)
+	if err1 != nil {
+		log.Printf("primary source warn: %v", err1)
+	}
+	mirrorByCC, err2 := fetchMirrorIndex(want)
+	if err2 != nil {
+		log.Printf("mirror source warn: %v", err2)
+	}
+	if len(apiByCC) == 0 && len(mirrorByCC) == 0 {
+		log.Printf("refresh skipped: all sources failed or empty")
 		return
 	}
-	byCC := map[string][]cand{}
-	for _, c := range list {
-		byCC[c.CC] = append(byCC[c.CC], c)
-	}
+	log.Printf("sources ready: api_countries=%d mirror_countries=%d", len(apiByCC), len(mirrorByCC))
+
 	for _, cc := range country {
 		path := filepath.Join(dir, strings.ToLower(cc)+".yaml")
 		old, order := readList(path)
@@ -291,39 +447,8 @@ func refreshOnce() {
 				alive[s.Name] = true
 			}
 		}
-		// candidates: TCP reachable only (UDP unprobed)
-		var cs []cand
-		var mu sync.Mutex
-		var wg sync.WaitGroup
-		sem := make(chan struct{}, 16)
-		for _, c := range byCC[cc] {
-			wg.Add(1)
-			sem <- struct{}{}
-			go func(c cand) {
-				defer wg.Done()
-				ok := reachable(c)
-				<-sem
-				if ok {
-					mu.Lock()
-					cs = append(cs, c)
-					mu.Unlock()
-				}
-			}(c)
-		}
-		wg.Wait()
-		var tcpOnly []cand
-		for _, c := range cs {
-			if c.Proto == "tcp" {
-				tcpOnly = append(tcpOnly, c)
-			}
-		}
-		// Only add TCP candidates. Adding unprobed UDP candidates was observed to
-		// break an otherwise healthy UDP exit after provider reload.
-		cs = tcpOnly
-		sort.Slice(cs, func(i, j int) bool { return cs[i].Speed > cs[j].Speed })
 		var entries []string
 		used := map[string]bool{}
-		// 1. keep currently healthy entries first
 		for _, n := range order {
 			if alive[n] && len(entries) < maxN {
 				entries = append(entries, old[n])
@@ -331,26 +456,104 @@ func refreshOnce() {
 			}
 		}
 		kept := len(entries)
-		// 2. add fresh reachable candidates
-		added := 0
-		for _, c := range cs {
-			if len(entries) >= maxN {
-				break
-			}
-			if used[c.Server] {
-				continue
-			}
-			entries = append(entries, render(c, fmt.Sprintf("%s-N%d-%s", cc, added+1, c.Server)))
-			used[c.Server] = true
-			added++
+		if kept >= maxN {
+			continue
 		}
-		// 3. if still nothing new and nothing healthy, keep old entries (never wipe)
+
+		added := 0
+		if apiList := apiByCC[cc]; len(apiList) > 0 {
+			var okList []cand
+			var mu sync.Mutex
+			var wg sync.WaitGroup
+			sem := make(chan struct{}, 12)
+			for _, c := range apiList {
+				if used[c.Server] {
+					continue
+				}
+				wg.Add(1)
+				sem <- struct{}{}
+				go func(c cand) {
+					defer wg.Done()
+					ok := tcpReachable(c.Server, c.Port)
+					<-sem
+					if ok {
+						mu.Lock()
+						okList = append(okList, c)
+						mu.Unlock()
+					}
+				}(c)
+			}
+			wg.Wait()
+			sort.Slice(okList, func(i, j int) bool { return okList[i].Speed > okList[j].Speed })
+			for _, c := range okList {
+				if len(entries) >= maxN {
+					break
+				}
+				if used[c.Server] {
+					continue
+				}
+				entries = append(entries, render(c, fmt.Sprintf("%s-N%d-%s", cc, added+1, c.Server)))
+				used[c.Server] = true
+				added++
+			}
+		}
+
+		if len(entries) < maxN {
+			mList := mirrorByCC[cc]
+			if len(mList) > 24 {
+				mList = mList[:24]
+			}
+			var mReach []mirrorItem
+			var mu sync.Mutex
+			var wg sync.WaitGroup
+			sem := make(chan struct{}, 12)
+			for _, m := range mList {
+				if used[m.Server] {
+					continue
+				}
+				wg.Add(1)
+				sem <- struct{}{}
+				go func(m mirrorItem) {
+					defer wg.Done()
+					ok := tcpReachable(m.Server, m.Port)
+					<-sem
+					if ok {
+						mu.Lock()
+						mReach = append(mReach, m)
+						mu.Unlock()
+					}
+				}(m)
+			}
+			wg.Wait()
+			sort.Slice(mReach, func(i, j int) bool {
+				if mReach[i].Verified != mReach[j].Verified {
+					return mReach[i].Verified
+				}
+				return mReach[i].LastSeen > mReach[j].LastSeen
+			})
+			for _, m := range mReach {
+				if len(entries) >= maxN {
+					break
+				}
+				if used[m.Server] {
+					continue
+				}
+				c, ok := fetchMirrorConfig(m)
+				if !ok {
+					continue
+				}
+				entries = append(entries, render(c, fmt.Sprintf("%s-M%d-%s", cc, added+1, c.Server)))
+				used[c.Server] = true
+				added++
+			}
+		}
+
 		if len(entries) == 0 {
 			log.Printf("%s: no healthy or reachable entries; keeping existing list (%d)", cc, len(order))
 			continue
 		}
 		if kept == len(order) && added == 0 {
-			continue // unchanged
+			continue
 		}
 		for i := range entries {
 			if !strings.HasSuffix(entries[i], "\n") {
@@ -391,7 +594,6 @@ func main() {
 		refreshOnce()
 		return
 	}
-	// wait for core API
 	for i := 0; i < 60; i++ {
 		if resp, err := http.Get(ctl + "/version"); err == nil {
 			resp.Body.Close()

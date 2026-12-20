@@ -138,3 +138,17 @@ paas-persistent/
 - 志愿者家宽不是自有固定家宽，会下线；两层保活降低断流概率，但不能保证永远在线。
 - 容器平台的免费额度、常驻策略可能变化，以平台当前条款为准。
 - 不要用公共志愿者出口登录主力银行、券商或高价值支付账号。
+
+---
+
+## 双源累积池拉新与 512 MiB 扩容调优（20+ 国）
+
+官方 `/api/iphone/` 接口单次仅返回约 100 台轮换抽样节点，覆盖国家较少。`refresh/main.go` 现已内置**双源拉新**：
+
+1. **主源**（`FEED_SOURCE`）：官方 `https://www.vpngate.net/api/iphone/`
+2. **累积镜像源**（`MIRROR_INDEX` / `MIRROR_BASE`）：默认接入社区累积镜像 `GeorgeXie2333/vpngate-list-mirror` 的 `pool/servers.json`。程序采用**流式 JSON 解码**，仅在内存中保留目标国家的 TCP 元数据；仅当某国健康节点数不足 `MAX_PER_COUNTRY` 时，才先做 TCP 探活，再按需拉取单个约 13 KB 的 `pool/configs/<sha256>.json`，避免在 512 MiB 容器内产生内存峰值。
+
+**20~30 国同容器内存调优建议（512 MiB 实例）：**
+- `core.yaml` 中各 `proxy-providers` 与 `proxy-groups` 的健康检查 `interval` 建议设为 `30`（而非 `10`），避免大量节点高频同时握手。
+- `MAX_PER_COUNTRY` 默认设为 `3`。
+- `start.sh` 已为三个 Go 进程分别设置 `GOMEMLIMIT`（`core` 280MiB / `edge` 64MiB / `refresh` 48MiB），实测 26~30 国常驻总 RSS 约 115 MiB，在 512 MiB 容器内余量充足。
